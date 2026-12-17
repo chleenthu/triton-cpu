@@ -28,7 +28,7 @@ export OMP_NUM_THREADS=8
 export TRITON_RISCV_LMUL=8
 #export TRITON_RISCV_LLVM_ARGS="-debug-only=expandpseudos"
 #export TRITON_LLVM_DEBUG_ONLY="analyze-tail-masks,tail-mask-to-evl,convert-memory-ops"
-#export TRITON_LLVM_DEBUG_ONLY="convert-memory-ops,expandpseudos"
+export TRITON_LLVM_DEBUG_ONLY="convert-memory-ops,expandpseudos"
 
 cd python/tutorials/cpu
 KERNEL=${KERNEL:-mask_branch}
@@ -36,7 +36,7 @@ export TRITON_ALWAYS_COMPILE=1
 export TRITON_KERNEL_DUMP=1
 export TRITON_DUMP_DIR=artifacts/dump/$KERNEL
 export TRITON_CPU_BACKEND=1
-#export TRITON_CPU_FLIP_TO_SHUFFLE=1
+#export TRITON_FLIP_TO_SHUFFLE=1
 export TRITON_VSETVL_CHUNK=1
 python rvv_"$KERNEL"_elf.py
 

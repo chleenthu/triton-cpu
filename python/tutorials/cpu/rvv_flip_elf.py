@@ -20,11 +20,11 @@ and transpose get lowered (and rematerialized) on the RVV backend:
                is the smallest form where the rebuild lowers max VP: with y * w0 - x or
                (y * w0) * (y * w1) - x the plan still fires, but the rebuild's vid / vrsub index
                costs one more VP than it saves (24 -> 25, 32 -> 33). The plan only fires with
-               TRITON_CPU_FLIP_TO_SHUFFLE=1; the default xor chain has no single flip to invert.
+               TRITON_FLIP_TO_SHUFFLE=1; the default xor chain has no single flip to invert.
 
 Note that tl.flip is not a dedicated op: the frontend (triton/language/standard.py) bitcasts to int,
 reshapes the flipped dim to (2, 2, ..., 2) and applies log2(n) xor-sum steps. With
-TRITON_CPU_FLIP_TO_SHUFFLE=1, ConvertFlipToShuffle turns that chain back into one vector.shuffle,
+TRITON_FLIP_TO_SHUFFLE=1, ConvertFlipToShuffle turns that chain back into one vector.shuffle,
 which LLVM lowers to vid / vrsub / vrgather.vv (by default the xor chain is kept). tl.permute, in
 contrast, is a tt.trans op.
 

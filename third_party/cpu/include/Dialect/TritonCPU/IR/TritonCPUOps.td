@@ -96,6 +96,30 @@ def TTC_TailMaskOp : TTC_Op<"tail_mask", [Pure]> {
   let assemblyFormat = "$bounds attr-dict `:` type($result)";
 }
 
+def TTC_BoxMaskOp : TTC_Op<"box_mask", [Pure]> {
+  let summary = "Box-shaped mask given by a lower and an upper bound per "
+                "dimension.";
+
+  let description = [{
+    Element (i_0, ..., i_{n-1}) of the result is true iff
+    lo_d <= i_d < hi_d for every dimension d, with the bounds given in
+    order (lo_0, hi_0, lo_1, hi_1, ...). Bounds are not clamped.
+    triton_cpu.tail_mask is the special case lo_d = 0.
+
+    Produced by the TTIR AnalyzeTailMasks pass for select conditions that
+    are a union (arith.ori) of such boxes, e.g. the causal mask of GQA
+    attention, where each token's rows [7t, 7t + 7) see keys [0, base + t).
+  }];
+
+  let arguments = (ins Variadic<I32>:$bounds);
+
+  let results = (outs TT_BoolTensor:$result);
+
+  let hasVerifier = 1;
+
+  let assemblyFormat = "$bounds attr-dict `:` type($result)";
+}
+
 def GlobalMemory : Resource<"::mlir::triton::GlobalMemory">;
 
 

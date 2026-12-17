@@ -245,3 +245,33 @@ The causal mask is not one box, but every row of it is a prefix: element `(i, j)
 | 9 | Output store (same mask `%Q_53` as the Q load) | Box rank 2 | Same as #4 |
 
 The `i // 7` is the GQA structure: rows 0–6, 7–13 and 14–15 each share one key bound, one more key per token. Using #7 would still need a `tail_mask` form with a per-row bound and a per-row lowering of the `select`.
+
+### After `triton_cpu.box_mask` for the causal `select`
+
+`tail_mask` only describes boxes anchored at 0, but the causal mask is a union of boxes once a box may start anywhere: each token's rows form a band with its own key bound. `triton_cpu.box_mask` takes a lower and an upper bound per dimension, `(lo_0, hi_0, lo_1, hi_1, ...)`, and element `(i_0, ..., i_{n-1})` is on iff `lo_d <= i_d < hi_d` for every `d`.
+
+`analyzeBands` describes a mask as a union of such boxes:
+
+- **A box:** one band starting at 0.
+- **`andi`:** intersects bands, using the per-axis max of `lo` and min of `hi`.
+- **A compare whose range side and bound side run along different axes:** the bound side may use the `divsi` form. Rows with the same `(start + i) / div` form one band.
+
+For a `select` condition, the pass emits one `box_mask` per band, joined with `arith.ori`. For #7 that's 3 `box_mask` + 2 `ori`: rows `[0, 7)`, `[7, 14)` and `[14, 16)` with key bounds `base`, `base + 1` and `base + 2`, each row band also limited by the row mask.
+
+ConvertElementwiseOps lowers a `select` whose condition is an `ori` of `box_mask`s (rank 2, constant row lower bounds, key lower bound 0) to one key bound per row: the max over the bands containing that row. It then builds a `vector<16x1xi32>` with `vector.from_elements`, broadcasts it, and does one 2-D compare against the key index. No i1 mask is rebuilt row by row. A lone `box_mask` lowers to `lo <= i < hi` compares.
+
+| # | Mask use | Result | Why |
+|---|---|---|---|
+| 1 | `select` of `tl.where(offs_d < HEAD_SIZE, 1, 0)` | Box 64 | Full width, so the mask is all on |
+| 2 | `select` of query_mask_0 | Box rank 1 | `i < 7 * (cur_batch_query_len - %0)` |
+| 3 | `select` of query_mask_1 | Box rank 1 | `kv_head_idx < 2 ? 16 : 0` |
+| 4 | Q load (`%Q_53`) | Box rank 2 | `dim_mask` × query_mask_0 × query_mask_1 |
+| 5 | K load | Box rank 2 | `dim_mask` (64, full) × `tile_mask` |
+| 6 | V load | Box rank 2 | `tile_mask` × `dim_mask` (64, full) |
+| 7 | Causal `select` (`%S_134`) | **3 `box_mask` + 2 `ori`** | One band per token: rows `[0,7)`, `[7,14)`, `[14,16)`, keys `< base`, `base + 1`, `base + 2` |
+| 8 | `select` of `safe_m_j` | failed | `cmpf ogt`, a float compare |
+| 9 | Output store (same mask `%Q_53` as the Q load) | Box rank 2 | Same as #4 |
+
+On the board (LMUL=1, 20 iterations, 3 warmup, 3 runs each), the kernel takes 50.5 / 52.2 / 51.2 ms (average 51.3 ms), against 53.5 / 53.9 / 53.3 ms (average 53.6 ms) with the old causal compare and `andi`: about 4% faster.
+
+The per-row scalar part could be shorter. Each band's row bound is `min(7, rows)`, `min(14, rows)` and so on, and the lowering does not read the constant out of the `minsi`. So rows 7–15 also check the earlier bands and take a `maxsi` over them.

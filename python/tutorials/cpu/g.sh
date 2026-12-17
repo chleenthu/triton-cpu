@@ -46,7 +46,7 @@ export TRITON_ALWAYS_COMPILE=1
 export TRITON_KERNEL_DUMP=1
 export TRITON_DUMP_DIR=artifacts/dump/non_$KERNEL
 export TRITON_CPU_BACKEND=1
-#export TRITON_CPU_FLIP_TO_SHUFFLE=1
+#export TRITON_FLIP_TO_SHUFFLE=1
 #export TRITON_VSETVL_CHUNK=1
 #python python/tutorials/cpu/rvv_03-matrix-multiplication_elf.py
 python rvv_"$KERNEL"_elf.py

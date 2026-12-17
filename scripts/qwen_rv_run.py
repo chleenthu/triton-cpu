@@ -15,6 +15,7 @@ from triton.backends.cpu.riscv import build_standalone_executable, compile_kerne
 OUT = os.path.expanduser(os.environ.get("QWEN_RV_DIR", "~/qwen_rv"))
 HOST = os.environ.get("TRITON_RISCV_HOST", "chlee@140.114.78.64")
 ITERS = 10
+MIN_MS = 300  # timed wall time per runner call
 
 RUNNER = r"""#include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@ static void save(const char *p, void *b, size_t n) {
 }
 extern void SYM(TYPES);
 static void run(DECLS) {
+#pragma omp parallel for collapse(3) schedule(static)
   for (uint32_t x = 0; x < GX; ++x)
     for (uint32_t y = 0; y < GY; ++y)
       for (uint32_t z = 0; z < GZ; ++z)
@@ -43,11 +45,19 @@ int main(void) {
 LOADS
   run(NAMES);
 SAVES
+  // warm up, then time at least ITERS launches and at least MIN_MS of wall time
+  for (int i = 0; i < 2; ++i) run(NAMES);
   struct timespec t0, t1;
+  long n = 0;
+  double ms = 0;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  for (int i = 0; i < ITERS; ++i) run(NAMES);
-  clock_gettime(CLOCK_MONOTONIC, &t1);
-  printf("%.3f ms\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / ITERS);
+  do {
+    run(NAMES);
+    ++n;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+  } while (n < ITERS || ms < MIN_MS);
+  printf("%.4f ms\n", ms / n);
 }
 """
 
@@ -107,7 +117,7 @@ def make_runner(sym, meta, where, spans, outs):
             .replace("DECLS", ", ".join(decls) or "void").replace("CALL", "".join(f"{a}, " for a in names))
             .replace("NAMES", ", ".join(names)).replace("LOADS", "\n".join(loads))
             .replace("SAVES", "\n".join(saves)).replace("GX", str(gx)).replace("GY", str(gy))
-            .replace("GZ", str(gz)).replace("ITERS", str(ITERS)))
+            .replace("GZ", str(gz)).replace("ITERS", str(ITERS)).replace("MIN_MS", str(MIN_MS)))
 
 
 def load_kernel(d, name):
