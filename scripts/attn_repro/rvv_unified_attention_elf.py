@@ -39,6 +39,29 @@ _TORCH_TO_TT = {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float32: "f
                 torch.int32: "i32", torch.int64: "i64"}
 
 
+def _written_slots_only(rec, k, ref):
+    """reshape_and_cache's captured 'after' cache was snapshotted at a different moment
+    than its input, so slots the kernel does not write differ too. Expect the input
+    storage with only the slot_mapping slots taken from 'after'."""
+    before = rec["kwargs"][k]["storage"]
+    if "slot_mapping_ptr" not in rec["kwargs"]:
+        return ref["storage"]
+    kw = rec["kwargs"]
+    st, bs = ref["stride"], ref["shape"][1]
+    idx = []
+    for s in kw["slot_mapping_ptr"].tolist():
+        if s < 0:
+            continue
+        b, o = divmod(s, bs)
+        base = b * st[0] + o * st[1]
+        for h in range(kw["num_heads"]):
+            idx.extend(range(base + h * st[2], base + h * st[2] + kw["head_size"] * st[3], st[3]))
+    out = before.clone()
+    idx = torch.tensor(idx)
+    out[idx] = ref["storage"][idx]
+    return out
+
+
 def build_launch(name):
     rec = torch.load(os.path.join(repro.CAPTURED, name + ".pt"), weights_only=False)
     fn = repro.KERNELS[rec["name"]]
@@ -66,6 +89,8 @@ def build_launch(name):
             elif isinstance(v, float):
                 signature[k] = "fp32"
     for k, ref in rec["after"].items():
+        if isinstance(ref, dict) and "storage" in ref:  # KV cache: compare the storage
+            ref = _written_slots_only(rec, k, ref)
         expected[k] = ref.flatten().tolist()
     return rec, fn, arguments, constexprs, signature, expected
 

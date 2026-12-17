@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
 #include "mlir/Dialect/Index/IR/IndexOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
@@ -61,6 +62,7 @@ public:
     addIllegalOp<triton::FpToFpOp>();
     addIllegalOp<triton::ExternElementwiseOp>();
     addIllegalOp<triton::cpu::TailMaskOp>();
+    addIllegalOp<triton::cpu::BoxMaskOp>();
   }
 };
 
@@ -189,6 +191,140 @@ struct TailMaskOpConversion
   }
 };
 
+// The i32 vector of `vecTy`'s shape whose elements are their index along
+// dimension `dim`.
+static Value indexAlong(OpBuilder &b, Location loc, VectorType vecTy,
+                        int64_t dim) {
+  auto i32VecTy = VectorType::get(vecTy.getShape(), b.getI32Type());
+  SmallVector<int64_t> strides(vecTy.getRank(), 1);
+  for (int64_t d = vecTy.getRank() - 2; d >= 0; --d)
+    strides[d] = strides[d + 1] * vecTy.getDimSize(d + 1);
+  SmallVector<int32_t> vals;
+  for (int64_t i = 0; i < vecTy.getNumElements(); ++i)
+    vals.push_back((i / strides[dim]) % vecTy.getDimSize(dim));
+  return arith::ConstantOp::create(
+      b, loc, i32VecTy, DenseElementsAttr::get(i32VecTy, ArrayRef(vals)));
+}
+
+// triton_cpu.box_mask -> AND over d of lo_d <= i_d < hi_d, as vector
+// compares against index vectors. Checks that always hold (lo_d = 0,
+// hi_d >= size) are left out.
+struct BoxMaskOpConversion
+    : public OpConversionPattern<triton::cpu::BoxMaskOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::cpu::BoxMaskOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto vecTy = cast<VectorType>(getTypeConverter()->convertType(op.getType()));
+    auto i32VecTy = VectorType::get(vecTy.getShape(), rewriter.getI32Type());
+    ValueRange bounds = adaptor.getBounds();
+    Value res;
+    auto conj = [&](Value c) {
+      res = res ? arith::AndIOp::create(rewriter, loc, res, c).getResult() : c;
+    };
+    for (int64_t d = 0; d < vecTy.getRank(); ++d) {
+      Value lo = bounds[2 * d], hi = bounds[2 * d + 1];
+      auto loC = getConstantIntValue(lo), hiC = getConstantIntValue(hi);
+      bool needLo = !loC || *loC > 0;
+      bool needHi = !hiC || *hiC < vecTy.getDimSize(d);
+      if (!needLo && !needHi)
+        continue;
+      Value idx = indexAlong(rewriter, loc, vecTy, d);
+      if (needLo)
+        conj(arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::sge, idx,
+            vector::BroadcastOp::create(rewriter, loc, i32VecTy, lo)));
+      if (needHi)
+        conj(arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::slt, idx,
+            vector::BroadcastOp::create(rewriter, loc, i32VecTy, hi)));
+    }
+    if (!res)
+      res = arith::ConstantOp::create(rewriter, loc, vecTy,
+                                      DenseElementsAttr::get(vecTy, true));
+    rewriter.replaceOp(op, res);
+    return success();
+  }
+};
+
+// arith.select whose (rank-2) condition is a union (arith.ori) of
+// triton_cpu.box_mask with constant row lower bounds and column lower bound
+// 0, e.g. the causal mask from AnalyzeTailMasks. Every row is then a prefix
+// of the columns: row i is on for columns [0, H_i) with
+//   H_i = max over the boxes b with lo0_b <= i < hi0_b of hi1_b  (else 0),
+// a scalar per row. The mask is one compare of the column index against the
+// row-wise H, and is never assembled from per-row i1 pieces.
+// (A variant with one shared column mask per box, rows selecting it, cut the
+// vector compares from 16 to 4 for the causal mask but was ~2.6% slower on
+// the board: the per-row i1 mask work costs more on RVV than it saves.)
+struct SelectOfBoxMasksConversion
+    : public OpConversionPattern<arith::SelectOp> {
+  using OpConversionPattern::OpConversionPattern;
+  static bool collect(Value v, SmallVectorImpl<triton::cpu::BoxMaskOp> &out) {
+    if (auto box = v.getDefiningOp<triton::cpu::BoxMaskOp>()) {
+      out.push_back(box);
+      return true;
+    }
+    if (auto ori = v.getDefiningOp<arith::OrIOp>())
+      return collect(ori.getLhs(), out) && collect(ori.getRhs(), out);
+    return false;
+  }
+  LogicalResult
+  matchAndRewrite(arith::SelectOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto condTy = dyn_cast<RankedTensorType>(op.getCondition().getType());
+    if (!condTy || condTy.getRank() != 2)
+      return failure();
+    SmallVector<triton::cpu::BoxMaskOp> boxes;
+    if (!collect(op.getCondition(), boxes))
+      return failure();
+    for (auto box : boxes) {
+      auto lo0 = getConstantIntValue(box.getBounds()[0]);
+      auto lo1 = getConstantIntValue(box.getBounds()[2]);
+      if (!lo0 || !lo1 || *lo1 != 0)
+        return failure();
+    }
+    auto loc = op.getLoc();
+    auto resTy = cast<VectorType>(getTypeConverter()->convertType(op.getType()));
+    int64_t rows = resTy.getDimSize(0);
+    auto i32 = rewriter.getI32Type();
+    Value zero = arith::ConstantIntOp::create(rewriter, loc, i32, 0);
+    SmallVector<Value> rowHi;
+    for (int64_t i = 0; i < rows; ++i) {
+      Value h = zero;
+      Value iC = arith::ConstantIntOp::create(rewriter, loc, i32, i);
+      for (auto box : boxes) {
+        if (*getConstantIntValue(box.getBounds()[0]) > i)
+          continue;
+        Value hi0 = box.getBounds()[1], hi1 = box.getBounds()[3];
+        Value v = hi1;
+        auto hi0C = getConstantIntValue(hi0);
+        if (hi0C && *hi0C <= i)
+          continue;
+        if (!hi0C) {
+          Value in = arith::CmpIOp::create(
+              rewriter, loc, arith::CmpIPredicate::slt, iC, hi0);
+          v = arith::SelectOp::create(rewriter, loc, in, hi1, zero);
+        }
+        h = h == zero ? v : arith::MaxSIOp::create(rewriter, loc, h, v);
+      }
+      rowHi.push_back(h);
+    }
+    auto colTy = VectorType::get({rows, 1}, i32);
+    auto i32VecTy = VectorType::get(resTy.getShape(), i32);
+    Value hiCol = vector::FromElementsOp::create(rewriter, loc, colTy, rowHi);
+    Value hiVec = vector::BroadcastOp::create(rewriter, loc, i32VecTy, hiCol);
+    Value colIdx = indexAlong(rewriter, loc, i32VecTy, 1);
+    Value mask = arith::CmpIOp::create(rewriter, loc,
+                                       arith::CmpIPredicate::slt, colIdx, hiVec);
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(
+        op, mask, adaptor.getTrueValue(), adaptor.getFalseValue());
+    return success();
+  }
+};
+
 struct ConvertElementwiseOps
     : public triton::impl::ConvertElementwiseOpsBase<ConvertElementwiseOps> {
   using ConvertElementwiseOpsBase::ConvertElementwiseOpsBase;
@@ -295,6 +431,10 @@ struct ConvertElementwiseOps
     patterns.add<ClampFOpConversion>(typeConverter, context);
     patterns.add<FpToFpOpConversion>(typeConverter, context);
     patterns.add<TailMaskOpConversion>(typeConverter, context);
+    patterns.add<BoxMaskOpConversion>(typeConverter, context);
+    // Before the generic select conversion (higher benefit).
+    patterns.add<SelectOfBoxMasksConversion>(typeConverter, context,
+                                             /*benefit=*/2);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();

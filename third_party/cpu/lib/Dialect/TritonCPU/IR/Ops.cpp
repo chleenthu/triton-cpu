@@ -16,6 +16,14 @@ LogicalResult TailMaskOp::verify() {
   return success();
 }
 
+LogicalResult BoxMaskOp::verify() {
+  if (static_cast<int64_t>(getBounds().size()) != 2 * getType().getRank())
+    return emitOpError("expects a lower and an upper bound per result "
+                       "dimension, got ")
+           << getBounds().size() << " bounds for rank " << getType().getRank();
+  return success();
+}
+
 LogicalResult PrintOp::verify() {
   if (getOperands().size() > 1)
     return emitOpError("expects at most one operand");

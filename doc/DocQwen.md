@@ -143,39 +143,76 @@ the names), on GPU the GEMMs are separate calls (`fused_add_rms_norm_*`).
 `scripts/qwen_capture.py` keeps the last launch of every kernel (the real
 prefill); `scripts/qwen_rv_run.py` compiles it for riscv64, runs it once on the
 board with the captured inputs, compares every buffer the x86 launch changed
-(`rtol = atol = 1e-2`), then times it (mean of 10, single thread).
+(`rtol = atol = 1e-2`), then times it (mean of 10 launches, single thread).
+
+Both tables: build of 2026-12-10 (after the 2026-11-22 riscv LLVM options fix), no
+flags, fresh caches, 3 rounds alternating the two flows; ms is the mean of the 3
+rounds. The two flows are comparable with each other.
+
+## vLLM (20 kernels)
 
 | Kernel | Check | ms | Max error |
 |---|---|---|---|
-| `_apply_write_kernel` | PASS | 0.002 | 0 |
+| `_apply_write_kernel` | PASS | 0.010 | 0 |
 | `_combine_sampled_and_draft_tokens_kernel` | PASS | 0.000 | 0 |
-| `_compute_slot_mappings_kernel` | run failed (exit 255) | – | – |
-| `_gather_block_tables_kernel` | skipped | – | – |
+| `_compute_slot_mappings_kernel` | PASS | 0.110 | 0 |
+| `_gather_block_tables_kernel` | PASS | 0.012 | 0 |
 | `_get_num_sampled_and_rejected_kernel` | PASS | 0.000 | 0 |
-| `_gumbel_sample_kernel` | PASS | 1.874 | 0 |
+| `_gumbel_sample_kernel` | PASS | 3.226 | 0 |
 | `_post_update_kernel` | PASS | 0.000 | 0 |
-| `_prepare_pos_seq_lens_kernel` | PASS | 0.008 | 0 |
-| `_prepare_prefill_inputs_kernel` | PASS | 0.002 | 0 |
-| RMSNorm + embedding `rsqrt_0` | PASS | 1.211 | 0 |
-| RMSNorm + embedding `rsqrt_3` | PASS | 1.985 | 0 |
-| RMSNorm + embedding `rsqrt_5` | PASS | 2.848 | 0 |
-| RMSNorm + embedding `rsqrt_6` | PASS | 3.927 | 0 |
-| RMSNorm + residual `rsqrt_7` | PASS | 1.750 | 0 |
-| RMSNorm + residual `rsqrt_8` | PASS | 2.852 | 0 |
-| RMSNorm + residual `rsqrt_9` | PASS | 3.639 | 0 |
-| RMSNorm + residual `rsqrt_10` | PASS | 5.171 | 0 |
-| RoPE `view_1` | PASS | 1475.972 | 0 |
-| RoPE `view_2` | PASS | 207.292 | 0 |
-| SiLU-mul `silu_slice_4` | PASS | 8185.040 | 0 |
+| `_prepare_pos_seq_lens_kernel` | PASS | 0.015 | 0 |
+| `_prepare_prefill_inputs_kernel` | PASS | 0.010 | 0 |
+| RMSNorm + embedding `rsqrt_0` | PASS | 2.062 | 0 |
+| RMSNorm + embedding `rsqrt_3` | PASS | 4.185 | 0 |
+| RMSNorm + embedding `rsqrt_5` | PASS | 5.937 | 0 |
+| RMSNorm + embedding `rsqrt_6` | PASS | 9.322 | 0 |
+| RMSNorm + residual `rsqrt_7` | PASS | 3.828 | 0 |
+| RMSNorm + residual `rsqrt_8` | PASS | 5.612 | 0 |
+| RMSNorm + residual `rsqrt_9` | PASS | 7.637 | 0 |
+| RMSNorm + residual `rsqrt_10` | PASS | 11.001 | 0 |
+| RoPE `view_1` | PASS | 764.503\* | 0 |
+| RoPE `view_2` | PASS | 109.962 | 0 |
+| SiLU-mul `silu_slice_4` | PASS | 4666.938 | 0 |
 
-- **Max error** is absolute, in bf16. In this run every checked kernel matches the
-  x86 result exactly.
-- **`_compute_slot_mappings_kernel`:** the board run exits with status 255 and no
-  stderr. The kernel reads `*_block_table_ptrs`, tables of raw x86 addresses, which
-  are invalid on the board. This is a limit of replaying one launch in isolation,
-  not of triton-cpu.
-- **`_gather_block_tables_kernel`** is skipped: its captured x86 launch changed no
-  buffer, so there is nothing to compare, and `qwen_rv_run.py` does not run it.
+\* Mean of rounds 2 and 3: in round 1 `qwen_rv_run.py` hit a missing file in the
+fresh compile cache (`FileNotFoundError` on the kernel's `.source`); rounds 2 and 3
+passed.
+
+- **Max error** is absolute, in bf16. Every kernel matches the x86 result exactly.
+- **`_compute_slot_mappings_kernel` and `_gather_block_tables_kernel`** read
+  `*_block_table_ptrs`, tables of raw x86 addresses. `qwen_capture.py` also saves the
+  tensors those addresses point to, and `qwen_rv_run.py` rewrites the tables to the
+  board copies before the launch, so both run and are checked.
+- Kernels at about 0.01 ms or below are under the timer's resolution.
+
+## TorchInductor (18 kernels)
+
+The same flow for the TorchInductor run (`scripts/model_forward.sh`:
+`qwen_capture.py qwen_forward_seq128.py`, then `qwen_rv_run.py` with
+`QWEN_RV_DIR=~/qwen_rv_forward`), re-captured on x86 on 2026-12-10.
+
+| Kernel | Check | ms | Max error |
+|---|---|---|---|
+| Softmax `softmax_…_where_6` | PASS | 21.008 | 0 |
+| RMSNorm + embedding `rsqrt_0` | PASS | 2.102 | 0 |
+| RMSNorm + embedding `rsqrt_9` | PASS | 4.341 | 0 |
+| RMSNorm + embedding `rsqrt_11` | PASS | 6.138 | 0 |
+| RMSNorm + embedding `rsqrt_12` | PASS | 9.168 | 0 |
+| RMSNorm + residual `rsqrt_13` | PASS | 4.165 | 0 |
+| RMSNorm + residual `rsqrt_14` | PASS | 6.345 | 0 |
+| RMSNorm + residual `rsqrt_15` | PASS | 8.202 | 0 |
+| RMSNorm + residual `rsqrt_16` | PASS | 11.858 | 0 |
+| RMSNorm + residual `rsqrt_17` | PASS | 3.751 | 0 |
+| RoPE `neg_slice_transpose_view_1` | PASS | 1.775 | 0 |
+| RoPE `cat_neg_slice_transpose_view_2` | PASS | 2.942 | 0 |
+| RoPE `neg_slice_transpose_view_3` | PASS | 0.243 | 0 |
+| RoPE `cat_neg_slice_transpose_view_4` | PASS | 0.208 | 0 |
+| `add_bmm_cat_clone_expand_mul_transpose_unsqueeze_view_5` | PASS | 28.690 | 0 |
+| `clone_expand_transpose_unsqueeze_view_7` | PASS | 3.394 | 0 |
+| `clone_transpose_view_8` | PASS | 4.016 | 0 |
+| SiLU-mul `unsafe_view_mul_silu_10` | PASS | 68.193 | 0 |
+
+- All 18 kernels match the x86 result exactly in all 3 rounds.
 
 # Masked loads/stores replaced by `TRITON_VSETVL_CHUNK`
 

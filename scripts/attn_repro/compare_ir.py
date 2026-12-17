@@ -10,7 +10,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 A = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "triton_dump")
 B = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "..", "triton_dump")
-KERNELS = ("kernel_unified_attention", "reduce_segments")
+KERNELS = ("kernel_unified_attention", "reduce_segments", "reshape_and_cache_kernel_flash")
 EXTS = ("ttir", "ttgir", "llir", "ptx", "sass")
 
 

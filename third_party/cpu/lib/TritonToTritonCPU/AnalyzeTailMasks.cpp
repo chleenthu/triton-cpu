@@ -884,6 +884,165 @@ std::optional<Box> analyzeMask(Value mask, int depth) {
   return res;
 }
 
+// A box with a lower and an upper bound per dimension: element
+// (i_0, ..., i_{n-1}) is on iff lo_d <= i_d < hi_d for every d
+// (triton_cpu.box_mask). A mask that is not a box can still be a union of a
+// few of them, e.g. the causal mask of GQA attention: the key bound depends
+// on the row, but only through (start + i) / div, so rows with the same
+// quotient form a band [r0, r1) x [0, base + q).
+struct Band {
+  SmallVector<ExprPtr> lo, hi;
+};
+using Bands = SmallVector<Band>; // union of the bands
+constexpr int64_t kMaxBands = 16;
+
+LLVM_ATTRIBUTE_UNUSED void printBands(const Bands &bands,
+                                      llvm::raw_ostream &os, unsigned indent) {
+  os.indent(indent) << "Bands count=" << bands.size() << "\n";
+  for (auto [k, band] : llvm::enumerate(bands)) {
+    os.indent(indent + 2) << "band " << k << ":\n";
+    for (size_t d = 0; d < band.lo.size(); ++d) {
+      os.indent(indent + 4) << "axis " << d << " lo:\n";
+      printExpr(band.lo[d], os, indent + 6);
+      os.indent(indent + 4) << "axis " << d << " hi:\n";
+      printExpr(band.hi[d], os, indent + 6);
+    }
+  }
+}
+
+std::optional<Bands> analyzeBands(Value mask, int depth);
+
+// The body of analyzeBands; analyzeBands wraps it with the debug dump.
+std::optional<Bands> analyzeBandsImpl(Value mask, int depth) {
+  auto note = [&](StringRef what) {
+    (void)what;
+    LLVM_DEBUG(llvm::dbgs().indent(2 * depth + 2) << what << "\n");
+  };
+  if (depth > kMaxDepth)
+    return std::nullopt;
+  auto shape = getShape(mask);
+  if (!shape || shape->empty() ||
+      !getElementTypeOrSelf(mask.getType()).isInteger(1))
+    return std::nullopt;
+  int64_t rank = shape->size();
+
+  // A box is one band starting at the origin.
+  if (auto box = analyzeMask(mask, depth + 1)) {
+    note("is box");
+    Band band;
+    band.lo.assign(rank, mkConst(0));
+    band.hi.assign(box->begin(), box->end());
+    return Bands{band};
+  }
+
+  Operation *def = mask.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+
+  // Intersection: every pair of bands, per-axis max of lo and min of hi.
+  if (isa<arith::AndIOp>(def)) {
+    note("is AndIOp");
+    auto l = analyzeBands(def->getOperand(0), depth + 1);
+    auto r = l ? analyzeBands(def->getOperand(1), depth + 1) : std::nullopt;
+    if (!r || int64_t(l->size() * r->size()) > kMaxBands)
+      return std::nullopt;
+    auto isZero = [](const ExprPtr &e) {
+      return e->kind == Expr::Const && e->cst == 0;
+    };
+    auto isFull = [&](const ExprPtr &e, int64_t d) {
+      return e->kind == Expr::Const && e->cst >= (*shape)[d];
+    };
+    Bands res;
+    for (const Band &a : *l)
+      for (const Band &b : *r) {
+        Band c;
+        for (int64_t d = 0; d < rank; ++d) {
+          c.lo.push_back(isZero(a.lo[d])   ? b.lo[d]
+                         : isZero(b.lo[d]) ? a.lo[d]
+                                           : mkBin(Expr::Max, a.lo[d], b.lo[d]));
+          c.hi.push_back(isFull(a.hi[d], d)   ? b.hi[d]
+                         : isFull(b.hi[d], d) ? a.hi[d]
+                                              : mkBin(Expr::Min, a.hi[d], b.hi[d]));
+        }
+        res.push_back(std::move(c));
+      }
+    return res;
+  }
+
+  // range_col + i_col < bound_row + (start + i_row) / div  (+ 1 for sle):
+  // the key bound of row i is base + q(i), base = bound - range (+ 1),
+  // q(i) = (start + i) / div. Rows with the same q form one band.
+  if (auto cmp = dyn_cast<arith::CmpIOp>(def)) {
+    note(("is CmpIOp " + arith::stringifyCmpIPredicate(cmp.getPredicate()))
+             .str());
+    Value rangeSide, boundSide;
+    int64_t extra = 0;
+    switch (cmp.getPredicate()) {
+    case arith::CmpIPredicate::slt:
+      rangeSide = cmp.getLhs(), boundSide = cmp.getRhs();
+      break;
+    case arith::CmpIPredicate::sle:
+      rangeSide = cmp.getLhs(), boundSide = cmp.getRhs(), extra = 1;
+      break;
+    case arith::CmpIPredicate::sgt:
+      rangeSide = cmp.getRhs(), boundSide = cmp.getLhs();
+      break;
+    case arith::CmpIPredicate::sge:
+      rangeSide = cmp.getRhs(), boundSide = cmp.getLhs(), extra = 1;
+      break;
+    default:
+      return std::nullopt;
+    }
+    auto range = analyzeInt(rangeSide, depth + 1);
+    auto bound = range ? analyzeInt(boundSide, depth + 1) : std::nullopt;
+    if (!bound || !range->isRange || !bound->isRange ||
+        range->axis == bound->axis || !range->isPlain() || bound->mod != 0)
+      return std::nullopt;
+    int64_t col = range->axis, row = bound->axis;
+    ExprPtr base = mkBin(Expr::Add,
+                         mkBin(Expr::Sub, bound->scalar, range->scalar),
+                         mkConst(extra));
+    Bands res;
+    int64_t rows = (*shape)[row];
+    for (int64_t r0 = 0; r0 < rows;) {
+      int64_t q = (bound->start + r0) / bound->div;
+      int64_t r1 = r0 + 1;
+      while (r1 < rows && (bound->start + r1) / bound->div == q)
+        ++r1;
+      Band band;
+      band.lo.assign(rank, mkConst(0));
+      band.hi = fullBox(*shape);
+      band.lo[row] = mkConst(r0);
+      band.hi[row] = mkConst(r1);
+      band.hi[col] = mkBin(Expr::Add, base, mkConst(q));
+      res.push_back(std::move(band));
+      r0 = r1;
+    }
+    if (int64_t(res.size()) > kMaxBands)
+      return std::nullopt;
+    note("is per-row bound compare");
+    return res;
+  }
+  return std::nullopt;
+}
+
+// Under -debug-only=analyze-tail-masks, dumped like analyzeMask, with the
+// bands it found.
+std::optional<Bands> analyzeBands(Value mask, int depth) {
+  unsigned indent = 2 * depth;
+  LLVM_DEBUG(llvm::dbgs().indent(indent)
+             << "analyzeBands depth=" << depth << " {\n");
+  std::optional<Bands> res = analyzeBandsImpl(mask, depth);
+  LLVM_DEBUG({
+    if (res)
+      printBands(*res, llvm::dbgs(), indent + 2);
+    else
+      llvm::dbgs().indent(indent + 2) << "failed\n";
+    llvm::dbgs().indent(indent) << "}\n";
+  });
+  return res;
+}
+
 // True if every SSA value e refers to (leaves and select conditions) is
 // visible at `user`. Bounds are materialized in front of the mask's user; a
 // box that looked through an scf.if can refer to values defined inside a
@@ -1480,8 +1639,45 @@ struct AnalyzeTailMasks
       if (mask.getDefiningOp<triton::cpu::TailMaskOp>())
         continue;
       std::optional<Box> box = analyzeMask(mask, 0);
-      if (!box)
+      if (!box) {
+        // Not a box: a select condition may still be a union of boxes with
+        // lower bounds (bands), e.g. the causal mask.
+        Operation *user = use->getOwner();
+        if (!isa<arith::SelectOp>(user))
+          continue;
+        std::optional<Bands> bands = analyzeBands(mask, 0);
+        if (!bands || bands->size() < 2)
+          continue; // a single band would be a box, already handled
+        bool visible = llvm::all_of(*bands, [&](const Band &band) {
+          return llvm::all_of(band.lo,
+                              [&](const ExprPtr &e) {
+                                return valuesDominate(e, user, dom);
+                              }) &&
+                 llvm::all_of(band.hi, [&](const ExprPtr &e) {
+                   return valuesDominate(e, user, dom);
+                 });
+        });
+        if (!visible) {
+          LLVM_DEBUG(llvm::dbgs()
+                     << "band bounds not visible at the user; skipped\n");
+          continue;
+        }
+        OpBuilder b(user);
+        Location loc = user->getLoc();
+        Value acc;
+        for (const Band &band : *bands) {
+          SmallVector<Value> bounds;
+          for (size_t d = 0; d < band.lo.size(); ++d) {
+            bounds.push_back(materialize(b, loc, band.lo[d]));
+            bounds.push_back(materialize(b, loc, band.hi[d]));
+          }
+          Value m = triton::cpu::BoxMaskOp::create(b, loc, mask.getType(),
+                                                   bounds);
+          acc = acc ? arith::OrIOp::create(b, loc, acc, m).getResult() : m;
+        }
+        use->set(acc);
         continue;
+      }
       Operation *user = use->getOwner();
       if (!llvm::all_of(*box, [&](const ExprPtr &e) {
             return valuesDominate(e, user, dom);

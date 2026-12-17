@@ -1,15 +1,18 @@
-# Standalone repro of vLLM's unified-attention Triton kernels, as run by
-# ../model.sh (Qwen2.5-0.5B, fp16, TRITON_ATTN backend, sm121).
+# Standalone repro of vLLM's attention-layer Triton kernels, as run by
+# ../model.sh (Qwen2.5-0.5B, fp16, TRITON_ATTN backend, sm121):
+#   reshape_and_cache_kernel_flash  write this step's K/V into the paged cache
+#   kernel_unified_attention        attention (2D prefill / 3D split-KV)
+#   reduce_segments                 combine 3D split-KV partials
 #
-#   python unified_attention_repro.py                 # real 128-token prefill (2D)
-#                                                     #  + first 3D decode-warmup call
-#   python unified_attention_repro.py --case all      # every captured call
+#   python unified_attention_repro.py                 # real 128-token prefill
+#                                                     #  + first 3D decode-warmup
+#   python unified_attention_repro.py --case all      # every captured call, in order
 #   python unified_attention_repro.py --list
 #
 # Kernel bodies = only the code paths that were compiled in model.sh (dead
 # constexpr branches removed). The signature keeps the same runtime args as
 # vLLM (incl. unused ones) so the TTIR is identical to
-# ../triton_cache/{LEN53FFT..., NARPBJGB...}/ apart from #loc.
+# ../triton_cache/{LEN53FFT..., NARPBJGB..., LH5DROKJ...}/ apart from #loc.
 #
 # Launch args are the exact kwargs vLLM passed, captured with
 # capture_sitecustomize.py into captured/*.pt (tensors + scalars + constexprs
@@ -21,9 +24,14 @@
 #   -> TritonAttentionImpl.forward (v1/attention/backends/triton_attn.py)
 #   -> unified_attention()        (v1/attention/ops/triton_unified_attention.py)
 #   -> kernel_unified_attention[grid](...)  [+ reduce_segments[grid](...) in 3D]
+# and, just before it in each layer:
+#   Attention.forward -> torch.ops.vllm.unified_kv_cache_update
+#   -> TritonAttentionImpl.do_kv_cache_update (triton_attn.py)
+#   -> triton_reshape_and_cache_flash()  (v1/attention/ops/triton_reshape_and_cache_flash.py)
+#   -> reshape_and_cache_kernel_flash[grid](...)
 #
-# "# L123" / "# H123" = line in vLLM's triton_unified_attention.py /
-# triton_attention_helpers.py.
+# "# L123" / "# H123" / "# R123" = line in vLLM's triton_unified_attention.py /
+# triton_attention_helpers.py / triton_reshape_and_cache_flash.py.
 import argparse
 import glob
 import os
@@ -299,14 +307,81 @@ def reduce_segments(
     tl.store(output_ptr + output_offset, acc, mask=dim_mask)             # L911
 
 
-KERNELS = {"kernel_unified_attention": kernel_unified_attention,
-           "reduce_segments": reduce_segments}
+# ---------------------------------------------------------------------------
+# KV-cache write (triton_reshape_and_cache_flash.py, R33)
+# 4D cache [num_blocks, block_size, num_heads, head_size]; no FP8, no
+# head-major / interleaved-V layout.
+# ---------------------------------------------------------------------------
+@triton.jit
+def reshape_and_cache_kernel_flash(
+    key_ptr,          # [num_tokens, num_heads, head_size]
+    value_ptr,        # [num_tokens, num_heads, head_size]
+    key_cache_ptr,    # [num_blocks, block_size, num_heads, head_size]
+    value_cache_ptr,  # [num_blocks, block_size, num_heads, head_size]
+    slot_mapping_ptr, # [num_tokens] int64
+    k_scale, v_scale,                              # unused (FP8 only); kept for same signature
+    key_stride: tl.int64,
+    value_stride: tl.int64,
+    block_stride: tl.int64,
+    head_stride: tl.int64,
+    dim_stride_k: tl.int64, dim_stride_v: tl.int64,  # unused (head-major only)
+    page_stride: tl.int64,
+    num_heads: tl.constexpr,
+    head_size: tl.constexpr,
+    block_size: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+):
+    # one program per token; tile = all heads x dims of that token's K/V row
+    token_idx = tl.program_id(axis=0)
+    slot_idx = tl.load(slot_mapping_ptr + token_idx).to(tl.int64)        # R63
+    if slot_idx < 0:
+        # Padding token that should be ignored.
+        return
 
-# The real 128-token prompt (2D), and the first 3D call -- the one that
-# compiled triton_cache/NARPBJGB... (3D only ran in vLLM's warmup dummy runs,
-# since model.sh generates max_tokens=1).
+    block_idx = slot_idx // block_size                                   # R68
+    block_offset = slot_idx % block_size
+
+    tile_i = tl.program_id(axis=1)
+    tile_offs = tl.arange(0, TILE_SIZE)
+    tile_pos = tile_i * TILE_SIZE + tile_offs
+    src_key_idx = token_idx * key_stride
+    src_value_idx = token_idx * value_stride                             # R75
+
+    # flat (head, dim) -> cache[block_idx, block_offset, head, dim]
+    cur_head = tile_pos // head_size                                     # R109
+    cur_dim = tile_pos % head_size
+    tgt_idx = (block_idx * block_stride
+               + block_offset * page_stride
+               + cur_head * head_stride
+               + cur_dim)                                                # R111
+
+    # [TILE_SIZE]
+    key_tile = tl.load(key_ptr + src_key_idx + tile_pos,
+                       mask=tile_pos < (num_heads * head_size))          # R120
+    # [TILE_SIZE]
+    value_tile = tl.load(value_ptr + src_value_idx + tile_pos,
+                         mask=tile_pos < (num_heads * head_size))        # R131
+
+    tl.store(key_cache_ptr + tgt_idx, key_tile,
+             mask=tile_pos < (num_heads * head_size))                    # R144
+    tl.store(value_cache_ptr + tgt_idx, value_tile,
+             mask=tile_pos < (num_heads * head_size))                    # R149
+    return
+
+
+KERNELS = {"kernel_unified_attention": kernel_unified_attention,
+           "reduce_segments": reduce_segments,
+           "reshape_and_cache_kernel_flash": reshape_and_cache_kernel_flash}
+LAUNCH_OPTIONS = ("num_warps", "num_stages", "num_ctas", "maxnreg")
+
+# The real 128-token prompt (KV write + 2D attention), and the first 3D call
+# -- the one that compiled triton_cache/NARPBJGB... (3D only ran in vLLM's
+# warmup dummy runs, since model.sh generates max_tokens=1) -- with the KV
+# write that preceded it.
 DEFAULT_CASES = [
+    "reshape_and_cache_kernel_flash_t128",
     "kernel_unified_attention_2d_q128_seqlen128",
+    "reshape_and_cache_kernel_flash_t1",
     "kernel_unified_attention_3d_q1_seqlen3",
     "reduce_segments_q1_seqlen3",
 ]
@@ -316,21 +391,53 @@ DEFAULT_CASES = [
 # replay captured vLLM launches
 # ---------------------------------------------------------------------------
 def load_case(name):
+    """Rebuild vLLM's launch kwargs. Strided views (paged KV cache, the V slice
+    of the fused qkv output) were saved as a raw storage span + shape/stride and
+    are rebuilt with as_strided, so the kernel sees the same memory layout."""
     rec = torch.load(os.path.join(CAPTURED, name + ".pt"), weights_only=False)
-    args = {}
+    args, spans = {}, {}
     for k, v in rec["kwargs"].items():
-        if isinstance(v, dict) and "storage" in v:      # KV cache: exact strided view
-            buf = v["storage"].to(DEV)
-            v = torch.as_strided(buf, v["shape"], v["stride"], 0)
+        if isinstance(v, dict) and "storage" in v:
+            spans[k] = v["storage"].to(DEV)
+            v = torch.as_strided(spans[k], v["shape"], v["stride"], 0)
         elif isinstance(v, torch.Tensor):
             v = v.to(DEV)
         args[k] = v
-    return rec, args
+    return rec, args, spans
+
+
+def _view(x, meta=None):
+    """Only the elements a (possibly strided) tensor actually covers. A saved
+    raw span of the K cache also holds V's half of each block (vLLM interleaves
+    K and V in one buffer), which must not be compared."""
+    if isinstance(x, dict):
+        meta, x = x, x["storage"]
+    if meta is None:
+        return x
+    return torch.as_strided(x, meta["shape"], meta["stride"], 0)
+
+
+def check_kv_chain(written, args, spans):
+    """The cache slots reshape_and_cache just wrote must be exactly what the
+    following attention launch read (vLLM captured attention's input after the
+    write). Compares only the elements the write changed."""
+    for k, (before, after) in written.items():
+        if k not in args:
+            continue
+        cur = args[k].cpu()
+        n = min(before.shape[0], cur.shape[0])          # common cache blocks
+        changed = before[:n] != after[:n]
+        same = torch.equal(after[:n][changed], cur[:n][changed])
+        print(f"   {k} written by reshape_and_cache ({int(changed.sum())} elems): "
+              f"{'matches' if same else 'DIFFERS from'} this kernel's input cache")
 
 
 def run_case(name, prev_outputs):
-    rec, args = load_case(name)
+    rec, args, spans = load_case(name)
     fn = KERNELS[rec["name"]]
+
+    if rec["name"] == "kernel_unified_attention" and "kv_written" in prev_outputs:
+        check_kv_chain(prev_outputs.pop("kv_written"), args, spans)
 
     # reduce_segments consumes the 3D kernel's segm_* outputs: chain them
     # if that kernel was replayed just before (else use vLLM's captured ones).
@@ -339,8 +446,11 @@ def run_case(name, prev_outputs):
             if k in prev_outputs:
                 args[k] = prev_outputs[k]
 
-    dropped = {k: v for k, v in args.items() if k not in fn.arg_names}
-    kw = {k: v for k, v in args.items() if k in fn.arg_names}
+    dropped = {k: v for k, v in args.items()
+               if k not in fn.arg_names and k not in LAUNCH_OPTIONS}
+    kw = {k: v for k, v in args.items() if k in fn.arg_names or k in LAUNCH_OPTIONS}
+    kv_before = {k: args[k].cpu() for k in ("key_cache_ptr", "value_cache_ptr")
+                 if rec["name"] == "reshape_and_cache_kernel_flash"}
     print(f"== {name}  grid={rec['grid']}")
     print("   args:", ", ".join(
         f"{k}={tuple(v.shape) if isinstance(v, torch.Tensor) else v}" for k, v in kw.items()))
@@ -354,11 +464,15 @@ def run_case(name, prev_outputs):
     ok = True
     for k, ref in rec["after"].items():
         got = kw[k].cpu()
+        ref = _view(ref)
         same = torch.equal(got, ref)
         ok &= same
         diff = (got.float() - ref.float()).abs().max().item()
         print(f"   {k}: {'bit-exact' if same else f'max|diff|={diff:.3g}'} vs vLLM (GPU)")
-    return ok, {k: kw[k] for k in rec["after"]}
+    out = {k: kw[k] for k in rec["after"]}
+    if kv_before:
+        out["kv_written"] = {k: (kv_before[k], kw[k].cpu()) for k in kv_before}
+    return ok, out
 
 
 def main():
@@ -372,9 +486,11 @@ def main():
     if a.list:
         print("\n".join(allcases))
         return
-    cases = allcases if a.case == ["all"] else a.case
-    if a.case == ["all"]:  # run each 3D kernel right before its reduce_segments
-        cases = sorted(cases, key=lambda c: (c.split("_seqlen")[-1], "reduce" in c))
+    if a.case == ["all"]:  # in vLLM's launch order (KV write -> attention -> reduce)
+        order = os.path.join(CAPTURED, "ORDER.txt")
+        cases = open(order).read().split() if os.path.exists(order) else allcases
+    else:
+        cases = a.case
 
     ok, prev = True, {}
     for c in cases:

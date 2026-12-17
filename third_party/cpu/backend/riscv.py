@@ -407,11 +407,15 @@ def deploy_and_run(local_files: Sequence[str | os.PathLike], remote_host: str, r
     scp_cmd = ["scp", *ssh_opts, *[str(p) for p in local_files], f"{remote_host}:{remote_dir}"]
     subprocess.run(scp_cmd, check=True, timeout=timeout)
     remote_name = os.path.basename(remote_exe)
-    env_prefix = "".join(f"{var}={os.environ[var]} " for var in ("TRITON_BENCH_ITERS", "TRITON_BENCH_WARMUP")
-                          if var in os.environ)
+    env_prefix = "".join(f"{var}={os.environ[var]} "
+                         for var in ("TRITON_BENCH_ITERS", "TRITON_BENCH_WARMUP", "OMP_NUM_THREADS")
+                         if var in os.environ)
+    # TRITON_RISCV_BOARD_LOCK: lock file on the board, held around the run (shared board)
+    lock = os.environ.get("TRITON_RISCV_BOARD_LOCK")
+    run = f"flock {lock} env {env_prefix}./{remote_name}" if lock else f"{env_prefix}./{remote_name}"
     ssh_cmd = [
         "ssh", *ssh_opts, remote_host,
-        f"chmod +x {remote_dir}/{remote_name} && cd {remote_dir} && {env_prefix}./{remote_name}"
+        f"chmod +x {remote_dir}/{remote_name} && cd {remote_dir} && {run}"
     ]
     return subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
 
