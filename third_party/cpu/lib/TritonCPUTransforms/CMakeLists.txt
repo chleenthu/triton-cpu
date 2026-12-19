@@ -11,6 +11,7 @@ add_triton_library(TritonCPUTransforms
     ConvertVectorContractToArmNeonBFMMLA.cpp
     DecomposeFpConversions.cpp
     OptimizeMasks.cpp
+    RVVIntrinsicLowering.cpp
     TailMaskToEVL.cpp
 
     DEPENDS
@@ -20,6 +21,7 @@ add_triton_library(TritonCPUTransforms
     TritonCPUIR
     MLIRArithDialect
     MLIRArmNeonDialect
+    MLIRMathTransforms
     MLIRTransforms
     MLIRVectorDialect
     MLIRVectorTransforms

@@ -12,7 +12,8 @@ from transformers import AutoModelForCausalLM
 
 inductor_config.cpu_backend = "triton"
 
-MODEL = os.path.join(os.environ["HOME"], "qwen2.5-0.5b-instruct")
+# SRC_MODEL: another model (local dir or HF id), default ~/qwen2.5-0.5b-instruct.
+MODEL = os.environ.get("SRC_MODEL", os.path.join(os.environ["HOME"], "qwen2.5-0.5b-instruct"))
 
 
 class ForwardOnly(torch.nn.Module):

@@ -593,6 +593,45 @@ static Value insertChunk(ConversionPatternRewriter &rewriter, Location loc,
       .getResult(0);
 }
 
+// No-tail fast path for TRITON_VSETVL_CHUNK. A tail mask whose bound is at
+// least the vector length (n) has no tail: the access is one plain full-width
+// load / store, with no per-chunk EVL, vsetvli or merge. With a constant EVL
+// that is decided here; with a runtime EVL the code branches:
+//   evl >= n ? full-width access : chunked access
+// so the chunked vsetvli code only runs when the block really has a tail.
+// Returns the block for the chunked path (the insertion point is left at its
+// start) and, through `fullBlock`, the block for the full-width access; both
+// must end with a branch to `joinBlock`. The ops after the original insertion
+// point are moved to `contBlock`.
+struct NoTailSplit {
+  Block *fullBlock, *chunkBlock, *joinBlock, *contBlock;
+};
+static NoTailSplit splitOnNoTail(ConversionPatternRewriter &rewriter,
+                                 Location loc, Value evl, int64_t n,
+                                 TypeRange joinArgTypes) {
+  Block *cur = rewriter.getBlock();
+  Block *cont = rewriter.splitBlock(cur, rewriter.getInsertionPoint());
+  Region *region = cur->getParent();
+  SmallVector<Location> locs(joinArgTypes.size(), loc);
+  Block *join = rewriter.createBlock(region, cont->getIterator(), joinArgTypes,
+                                     locs);
+  LLVM::BrOp::create(rewriter, loc, ValueRange{}, cont);
+  Block *chunkB = rewriter.createBlock(region, join->getIterator());
+  Block *fullB = rewriter.createBlock(region, chunkB->getIterator());
+  rewriter.setInsertionPointToEnd(cur);
+  Value nVal = LLVM::ConstantOp::create(rewriter, loc, evl.getType(),
+                                        rewriter.getIntegerAttr(evl.getType(), n));
+  Value full =
+      LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::sge, evl, nVal);
+  LLVM::CondBrOp::create(rewriter, loc, full, fullB, ValueRange{}, chunkB,
+                         ValueRange{});
+  return {fullB, chunkB, join, cont};
+}
+
+static unsigned getElemAlign(Type elemTy) {
+  return std::max<unsigned>(1, elemTy.getIntOrFloatBitWidth() / 8);
+}
+
 struct ChunkedVsetvlMaskedLoadOpConversion
     : public OpConversionPattern<vector::MaskedLoadOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -630,6 +669,20 @@ struct ChunkedVsetvlMaskedLoadOpConversion
     Type ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
     Value base = getRank1ElementPtr(rewriter, loc, adaptor.getBase(),
                                     adaptor.getIndices(), elemTy);
+    if (evl->constant && *evl->constant >= n) { // no tail: one full load
+      rewriter.replaceOp(op, LLVM::LoadOp::create(rewriter, loc, fullTy, base,
+                                                  getElemAlign(elemTy)));
+      return success();
+    }
+    std::optional<NoTailSplit> split;
+    if (!evl->constant) {
+      split = splitOnNoTail(rewriter, loc, evl->value, n, {fullTy});
+      rewriter.setInsertionPointToStart(split->fullBlock);
+      Value whole =
+          LLVM::LoadOp::create(rewriter, loc, fullTy, base, getElemAlign(elemTy));
+      LLVM::BrOp::create(rewriter, loc, ValueRange{whole}, split->joinBlock);
+      rewriter.setInsertionPointToStart(split->chunkBlock);
+    }
     Value allTrue = getAllTrueMask(rewriter, loc, chunkTy);
     Value result = passThru;
     for (int64_t start = 0; start < n; start += chunk) {
@@ -656,6 +709,11 @@ struct ChunkedVsetvlMaskedLoadOpConversion
                                evlVal}))
                    .getResult(0);
       result = insertChunk(rewriter, loc, result, part, fullTy, chunkTy, start);
+    }
+    if (split) {
+      LLVM::BrOp::create(rewriter, loc, ValueRange{result}, split->joinBlock);
+      result = split->joinBlock->getArgument(0);
+      rewriter.setInsertionPointToStart(split->contBlock);
     }
     rewriter.replaceOp(op, result);
     return success();
@@ -698,8 +756,21 @@ struct ChunkedVsetvlMaskedStoreOpConversion
     Type ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
     Value base = getRank1ElementPtr(rewriter, loc, adaptor.getBase(),
                                     adaptor.getIndices(), elemTy);
-    Value allTrue = getAllTrueMask(rewriter, loc, chunkTy);
     Value value = adaptor.getValueToStore();
+    if (evl->constant && *evl->constant >= n) { // no tail: one full store
+      LLVM::StoreOp::create(rewriter, loc, value, base, getElemAlign(elemTy));
+      rewriter.eraseOp(op);
+      return success();
+    }
+    std::optional<NoTailSplit> split;
+    if (!evl->constant) {
+      split = splitOnNoTail(rewriter, loc, evl->value, n, {});
+      rewriter.setInsertionPointToStart(split->fullBlock);
+      LLVM::StoreOp::create(rewriter, loc, value, base, getElemAlign(elemTy));
+      LLVM::BrOp::create(rewriter, loc, ValueRange{}, split->joinBlock);
+      rewriter.setInsertionPointToStart(split->chunkBlock);
+    }
+    Value allTrue = getAllTrueMask(rewriter, loc, chunkTy);
     for (int64_t start = 0; start < n; start += chunk) {
       MaskEVL ce = getChunkEVL(rewriter, loc, *evl, start, chunk);
       if (ce.constant == 0)
@@ -711,6 +782,10 @@ struct ChunkedVsetvlMaskedStoreOpConversion
           rewriter, loc,
           rewriter.getStringAttr(getVPIntrinsicName("store", chunkTy)),
           ValueRange({part, ptr, allTrue, getEVLValue(rewriter, loc, ce)}));
+    }
+    if (split) {
+      LLVM::BrOp::create(rewriter, loc, ValueRange{}, split->joinBlock);
+      rewriter.setInsertionPointToStart(split->contBlock);
     }
     rewriter.eraseOp(op);
     return success();

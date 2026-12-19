@@ -255,6 +255,12 @@ class CPUBackend(BaseBackend):
             cpu.passes.ttcpuir.add_convert_dot_to_amx(pm, amx_int8, amx_fp16, amx_bf16)
         if self.has_cpu_feature('avx512f'):
             cpu.passes.ttcpuir.add_convert_dot_to_fma(pm)
+        # riscv64 (experimental, off by default): TRITON_DOT_ROWLOOP=<rows> lowers dots to an
+        # scf.for over result rows through stack buffers (vle B row, scalar A, vfmacc.vf), <rows>
+        # accumulator rows per step, instead of the fully unrolled vector.contract, which
+        # broadcasts A with vrgather and spills the tiles.
+        if self.cpu_arch == "riscv64" and (rows := os.getenv("TRITON_DOT_ROWLOOP")):
+            cpu.passes.ttcpuir.add_convert_dot_to_row_loops(pm, int(rows))
         cpu.passes.ttcpuir.add_convert_dot_generic(pm)
         if self.cpu_arch in ("aarch64", "arm64") and self.has_cpu_feature("neon") and self.has_cpu_feature("bf16"):
             # Normalize eligible contracts to MMT and lower them to BFMMLA.
@@ -268,6 +274,11 @@ class CPUBackend(BaseBackend):
         promote_lib_math_to_fp32 = True
         cpu.passes.ttcpuir.add_convert_unsupported_ops(pm, promote_bf16_to_fp32, convert_mixed_precision_matmul,
                                                        promote_lib_math_to_fp32)
+        # riscv64 (experimental, off by default): TRITON_EXP_POLY=1 expands f32 vector math.exp and
+        # math.tanh into MLIR's polynomial approximations (there is no vector libm on riscv64, so
+        # they would otherwise become one expf / tanhf call per lane).
+        if self.cpu_arch == "riscv64" and os.getenv("TRITON_EXP_POLY") == "1":
+            cpu.passes.ttcpuir.add_expand_math_exp(pm)
         # riscv64: the board (SpacemiT X60) has no zvfbfmin, so native bf16 vector converts
         # (vfwcvtbf16 / vfncvtbf16) would raise SIGILL; do them with integer shifts instead.
         decompose_bf16_conv = (self.cpu_arch == "riscv64" or

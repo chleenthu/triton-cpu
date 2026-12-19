@@ -6,7 +6,10 @@ from vllm.config import CompilationConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
 
-MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+import os
+
+# SRC_MODEL / SRC_DTYPE: another model (e.g. unsloth/gemma-3-1b-it) and dtype; default Qwen2.5-0.5B, fp16.
+MODEL_ID = os.environ.get("SRC_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
 
 
 def main():
@@ -34,7 +37,7 @@ def main():
 
     llm = LLM(
         model=MODEL_ID,
-        dtype="float16",
+        dtype=os.environ.get("SRC_DTYPE", "float16"),
         tensor_parallel_size=1,
 
         # Force a Triton attention implementation so attention

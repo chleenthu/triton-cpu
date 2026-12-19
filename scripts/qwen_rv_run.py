@@ -141,6 +141,9 @@ def test(name):
     cst = {a[0]: a[2] for a in args if a[1] == "constexpr"}
     compiled, so = compile_kernel_to_so(load_kernel(d, meta["fn"]), {}, constexprs=cst, signature=sig)
     sym = compiled.metadata.name
+    # QWEN_RV_COMPILE_ONLY=1: only fill the Triton cache (no board), e.g. before taking the board lock
+    if os.environ.get("QWEN_RV_COMPILE_ONLY") == "1":
+        return "COMPILED"
 
     bufs = buffers(meta)
     where, spans = groups(bufs)
@@ -158,14 +161,30 @@ def test(name):
             f.write(blob)
     exe, lib = build_standalone_executable(sym, so, make_runner(sym, meta, where, spans, outs), f"{d}/run")
 
-    remote = f"{os.path.basename(OUT.rstrip('/'))}/{name}"
+    # QWEN_RV_REMOTE: board dir prefix (e.g. "vk_rv_src/"), so concurrent jobs do not share dirs
+    remote = f"{os.environ.get('QWEN_RV_REMOTE', '')}{os.path.basename(OUT.rstrip('/'))}/{name}"
     gs = [f"{d}/g{k}.bin" for k in range(len(spans))]
-    subprocess.run(["ssh", HOST, f"rm -rf {remote} && mkdir -p {remote}"], check=True)
+    # QWEN_RV_KEEP=1: the input buffers g*.bin (read-only on the board) stay there between
+    # runs and are sent only when missing or a different size; the caller removes the dir.
+    keep = os.environ.get("QWEN_RV_KEEP") == "1"
+    if keep:
+        want = " ".join(f"g{k}.bin:{os.path.getsize(g)}" for k, g in enumerate(gs))
+        have = subprocess.run(["ssh", HOST, f"mkdir -p {remote} && cd {remote} && for x in {want}; do "
+                               f"f=${{x%:*}}; [ \"$(stat -c %s $f 2>/dev/null)\" = \"${{x#*:}}\" ] || echo $f; done"],
+                              capture_output=True, text=True, check=True).stdout.split()
+        gs = [f"{d}/{x}" for x in have]
+    else:
+        subprocess.run(["ssh", HOST, f"rm -rf {remote} && mkdir -p {remote}"], check=True)
     subprocess.run(["scp", "-q", str(exe), str(lib), *gs, f"{HOST}:{remote}/"], check=True)
-    r = subprocess.run(["ssh", HOST, f"cd {remote} && ./run"], capture_output=True, text=True)
-    if r.returncode != 0:
-        return f"RUN FAILED (exit {r.returncode}): {r.stderr.strip()}"
-    subprocess.run(["scp", "-q", *[f"{HOST}:{remote}/gout{k}.bin" for k in outs], f"{d}/"], check=True)
+    try:
+        # each run holds ~/board.lock; a caller that already holds it sets QWEN_RV_LOCK=0
+        lock = "" if os.environ.get("QWEN_RV_LOCK") == "0" else "flock ~/board.lock "
+        r = subprocess.run(["ssh", HOST, f"cd {remote} && {lock}./run"], capture_output=True, text=True)
+        if r.returncode != 0:
+            return f"RUN FAILED (exit {r.returncode}): {r.stderr.strip()}"
+        subprocess.run(["scp", "-q", *[f"{HOST}:{remote}/gout{k}.bin" for k in outs], f"{d}/"], check=True)
+    finally:  # leave nothing on the board: the buffers can be hundreds of MB per kernel
+        subprocess.run(["ssh", HOST, f"cd {remote} && rm -f run *.so gout*.bin" if keep else f"rm -rf {remote}"])
 
     worst = 0.0
     for key in refs:

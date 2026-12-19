@@ -185,6 +185,13 @@ void init_triton_cpu_passes_ttcpuir(py::module_ &m) {
   m.def("add_convert_dot_to_fma", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::cpu::createConvertDotToFMA());
   });
+  m.def("add_convert_dot_to_row_loops",
+        [](mlir::PassManager &pm, int64_t rowBlock) {
+          pm.addPass(mlir::triton::cpu::createConvertDotToRowLoops(rowBlock));
+        });
+  m.def("add_expand_math_exp", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::cpu::createExpandMathExp());
+  });
   m.def("add_convert_dot_generic", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::cpu::createConvertDotGeneric());
   });
