@@ -86,7 +86,7 @@ const char *const kRISCV64CPU = "generic-rv64";
 // lowering of tail-masked fp16 loads), and fails with "Do not know how to
 // scalarize the result of this operator".
 const char *const kRISCV64Features =
-    "+m,+a,+f,+d,+c,+v,+zicsr,+zifencei,+relax,+zvfhmin,+zvl256b";
+    "+m,+a,+f,+d,+c,+v,+zicsr,+zifencei,+relax,+zvfhmin,+zvl256b,+zbb,+zbs,+zvfh";
 
 std::string getRISCV64Features() {
   std::string f = mlir::triton::tools::getStrEnv("TRITON_RISCV_FEATURES");
