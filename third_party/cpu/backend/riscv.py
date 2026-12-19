@@ -20,7 +20,7 @@ class Toolchain:
     cc: str
     sysroot: str | None
     gcc_toolchain: str | None
-    march: str = "rv64gcv"
+    march: str = "rv64gcv_zvfhmin"
     mabi: str = "lp64d"
 
     @classmethod
@@ -34,7 +34,7 @@ class Toolchain:
             cc=cc,
             sysroot=sysroot if os.path.isdir(sysroot) else None,
             gcc_toolchain=toolchain_dir if os.path.isdir(toolchain_dir) else None,
-            march=os.environ.get("TRITON_RISCV_MARCH", "rv64gcv"),
+            march=os.environ.get("TRITON_RISCV_MARCH", "rv64gcv_zvfhmin"),
             mabi=os.environ.get("TRITON_RISCV_MABI", "lp64d"),
         )
 

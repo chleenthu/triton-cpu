@@ -85,7 +85,13 @@ const char *const kRISCV64CPU = "generic-rv64";
 // the X60. Without it LLVM cannot legalize fp16 vp.load/vp.store (the EVL
 // lowering of tail-masked fp16 loads), and fails with "Do not know how to
 // scalarize the result of this operator".
-const char *const kRISCV64Features = "+m,+f,+d,+v,+zvfhmin";
+const char *const kRISCV64Features =
+    "+m,+a,+f,+d,+c,+v,+zicsr,+zifencei,+relax,+zvfhmin";
+
+std::string getRISCV64Features() {
+  std::string f = mlir::triton::tools::getStrEnv("TRITON_RISCV_FEATURES");
+  return f.empty() ? kRISCV64Features : f;
+}
 
 std::string getHostCPUName() {
   return isNativeTarget() ? llvm::sys::getHostCPUName().str() : kRISCV64CPU;
@@ -240,9 +246,16 @@ bool osSupportsBF16() {
 // Missing features are kept as false so callers can disable them instead of
 // inheriting the defaults of the CPU name.
 std::map<std::string, bool> getCPUFeatures() {
-  if (!isNativeTarget())
-    return {{"+m", true},       {"+f", true},        {"+d", true},
-            {"+v", true},       {"+zvfhmin", true}, {"+zvfbfmin", true}};
+  if (!isNativeTarget()) {
+    // the same list as kRISCV64Features (no zvfbfmin: the X60 lacks it)
+    std::map<std::string, bool> result;
+    llvm::SmallVector<llvm::StringRef> features;
+    std::string list = getRISCV64Features();
+    llvm::StringRef(list).split(features, ',');
+    for (llvm::StringRef f : features)
+      result[f.str()] = true;
+    return result;
+  }
 
   std::map<std::string, bool> result;
   for (const auto &feature : llvm::sys::getHostCPUFeatures())
@@ -268,7 +281,7 @@ std::map<std::string, bool> getCPUFeatures() {
 static std::string getCPUFeaturesString() {
   // riscv64 cross target: the fixed RV64GCV baseline (no zvfbfmin).
   if (!isNativeTarget())
-    return kRISCV64Features;
+    return getRISCV64Features();
   std::string result;
   for (const auto &[feature, enabled] : getCPUFeatures()) {
     if (!result.empty())
@@ -437,7 +450,7 @@ void setHostTarget(llvm::Module &module) {
   // Let IR-level passes (e.g. the vectorizer) see the target CPU/features.
   for (llvm::Function &function : module.functions()) {
     function.addFnAttr("target-cpu", kRISCV64CPU);
-    function.addFnAttr("target-features", kRISCV64Features);
+    function.addFnAttr("target-features", getRISCV64Features());
   }
 }
 
