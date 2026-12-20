@@ -41,6 +41,17 @@ struct Fp32ToBf16Conversion : public OpRewritePattern<arith::TruncFOp> {
         *roundingMode != arith::RoundingMode::to_nearest_even)
       return failure();
 
+    // TRITON_CONTIG_RUNS: a bf16 -> fp32 -> bf16 round trip (e.g. a copy
+    // kernel's .to(tl.float32) before a bf16 store) is exact, so return the
+    // bf16 source. Without this LLVM keeps only the NaN quieting, as a bf16
+    // fabs that it scalarizes when zvfbfmin is missing.
+    if (auto ext = src.getDefiningOp<arith::ExtFOp>();
+        ext && ext.getIn().getType() == op.getType() &&
+        getenv("TRITON_CONTIG_RUNS")) {
+      rewriter.replaceOp(op, ext.getIn());
+      return success();
+    }
+
     Location loc = op.getLoc();
     Value i32Src = op_bitcast(toInt32(src.getType()), src);
     if (!rtz) {

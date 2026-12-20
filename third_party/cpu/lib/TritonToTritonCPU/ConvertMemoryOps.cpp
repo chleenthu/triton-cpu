@@ -40,6 +40,25 @@ using namespace mlir::triton::cpu;
 
 namespace {
 
+// TRITON_CONTIG_RUNS: an access that is contiguous only in runs shorter than
+// the row (e.g. x0 = xindex % 64 in a transpose, contiguity 64 of a 512-wide
+// block) is lowered as one vector load/store per run, each from a scalar start
+// address, instead of a gather/scatter of a full vector of pointers. Returns
+// the run length, or 0 when the access does not qualify.
+template <class OpTy>
+int64_t getContiguousRunLength(AxisInfo *axisInfo, OpTy op) {
+  if (!axisInfo || !getenv("TRITON_CONTIG_RUNS"))
+    return 0;
+  mlir::Type type = getMemoryOpType(op);
+  if (!hasShape(type))
+    return 0;
+  int64_t rowLen = getShape(type).back();
+  int64_t run = axisInfo->getContiguity().back();
+  if (run < 8 || run >= rowLen || rowLen % run != 0)
+    return 0;
+  return run;
+}
+
 // Printing flags for the debug dump: name SSA values after their NameLoc
 // (%a_16, %rm_7, ...), like the TRITON_KERNEL_DUMP files, instead of %0, %1.
 OpPrintingFlags debugPrintingFlags() {
@@ -280,6 +299,11 @@ struct LoadOpConversion : public MemoryOpConversion<triton::LoadOp> {
                                            "vector load per row\n");
       return lowerToContiguousRowMajor(loadOp, rewriter);
     }
+    if (int64_t run = getContiguousRunLength(axisInfo, loadOp)) {
+      LLVM_DEBUG(llvm::dbgs().indent(2) << "contiguous runs of " << run
+                                        << ": one vector load per run\n");
+      return lowerToContiguousRuns(loadOp, run, rewriter);
+    }
     if (useGatherScatter && succeeded(lowerToGather(loadOp, rewriter))) {
       return success();
     }
@@ -347,6 +371,63 @@ struct LoadOpConversion : public MemoryOpConversion<triton::LoadOp> {
       }
     }
 
+    rewriter.replaceOp(loadOp, res);
+    return success();
+  }
+
+  LogicalResult lowerToContiguousRuns(triton::LoadOp loadOp, int64_t run,
+                                      ConversionPatternRewriter &rewriter) const {
+    auto loc = loadOp.getLoc();
+    auto vecTy =
+        dyn_cast<VectorType>(getTypeConverter()->convertType(loadOp.getType()));
+    auto shape = vecTy.getShape();
+    auto strides = computeStrides(shape);
+    int64_t rowLen = shape.back();
+    // bf16 vectors cannot be shuffled without zvfbfmin: move the bits as i16.
+    Type elemTy = vecTy.getElementType();
+    if (elemTy.isBF16())
+      elemTy = rewriter.getI16Type();
+    auto bitsTy = VectorType::get(shape, elemTy);
+    Type runVecTy = VectorType::get(run, elemTy);
+    Type runMemRefTy = MemRefType::get(run, elemTy);
+    Value mask = loadOp.getMask() ? rewriter.getRemappedValue(loadOp.getMask())
+                                  : nullptr;
+    Value zeroIdx = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    Value defaultVal = convertOtherVal(loadOp, rewriter);
+    if (bitsTy != vecTy)
+      defaultVal = vector::BitCastOp::create(rewriter, loc, bitsTy, defaultVal);
+    Value res = defaultVal;
+    for (int64_t idx = 0; idx < vecTy.getNumElements(); idx += rowLen) {
+      auto indices = delinearize(idx, strides);
+      SmallVector<int64_t> rowIdx(indices.begin(), indices.end() - 1);
+      Value rowMask = mask, rowDefault = defaultVal;
+      if (shape.size() > 1) {
+        rowDefault = vector::ExtractOp::create(rewriter, loc, defaultVal, rowIdx);
+        if (mask)
+          rowMask = vector::ExtractOp::create(rewriter, loc, mask, rowIdx);
+      }
+      for (int64_t off = 0; off < rowLen; off += run) {
+        indices.back() = off;
+        auto ptr = extractScalarPointer(loc, loadOp.getPtr(), indices, rewriter);
+        Value memRef =
+            triton::cpu::PtrToMemRefOp::create(rewriter, loc, runMemRefTy, ptr);
+        Value vec;
+        if (mask) {
+          Value runMask = vector::ExtractStridedSliceOp::create(
+              rewriter, loc, rowMask, {off}, {run}, {1});
+          Value passThru = vector::ExtractStridedSliceOp::create(
+              rewriter, loc, rowDefault, {off}, {run}, {1});
+          vec = vector::MaskedLoadOp::create(rewriter, loc, runVecTy, memRef,
+                                             zeroIdx, runMask, passThru);
+        } else {
+          vec = vector::LoadOp::create(rewriter, loc, runVecTy, memRef, zeroIdx);
+        }
+        res = vector::InsertStridedSliceOp::create(rewriter, loc, vec, res,
+                                                   indices, {1});
+      }
+    }
+    if (bitsTy != vecTy)
+      res = vector::BitCastOp::create(rewriter, loc, vecTy, res);
     rewriter.replaceOp(loadOp, res);
     return success();
   }
@@ -460,6 +541,11 @@ struct StoreOpConversion : public MemoryOpConversion<triton::StoreOp> {
                                            "vector store per row\n");
       return lowerToContiguousRowMajor(storeOp, rewriter);
     }
+    if (int64_t run = getContiguousRunLength(axisInfo, storeOp)) {
+      LLVM_DEBUG(llvm::dbgs().indent(2) << "contiguous runs of " << run
+                                        << ": one vector store per run\n");
+      return lowerToContiguousRuns(storeOp, run, rewriter);
+    }
     if (useGatherScatter && succeeded(lowerToScatter(storeOp, rewriter))) {
       return success();
     }
@@ -516,6 +602,55 @@ struct StoreOpConversion : public MemoryOpConversion<triton::StoreOp> {
       }
     }
 
+    rewriter.eraseOp(storeOp);
+    return success();
+  }
+
+  LogicalResult lowerToContiguousRuns(triton::StoreOp storeOp, int64_t run,
+                                      ConversionPatternRewriter &rewriter) const {
+    auto loc = storeOp.getLoc();
+    auto vals = rewriter.getRemappedValue(storeOp.getValue());
+    auto vecTy = dyn_cast<VectorType>(vals.getType());
+    auto shape = vecTy.getShape();
+    auto strides = computeStrides(shape);
+    int64_t rowLen = shape.back();
+    // bf16 vectors cannot be shuffled without zvfbfmin: move the bits as i16.
+    if (vecTy.getElementType().isBF16()) {
+      vecTy = VectorType::get(shape, rewriter.getI16Type());
+      vals = vector::BitCastOp::create(rewriter, loc, vecTy, vals);
+    }
+    Type runMemRefTy = MemRefType::get(run, vecTy.getElementType());
+    Value mask = storeOp.getMask()
+                     ? rewriter.getRemappedValue(storeOp.getMask())
+                     : nullptr;
+    Value zeroIdx = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    for (int64_t idx = 0; idx < vecTy.getNumElements(); idx += rowLen) {
+      auto indices = delinearize(idx, strides);
+      SmallVector<int64_t> rowIdx(indices.begin(), indices.end() - 1);
+      Value row = vals, rowMask = mask;
+      if (shape.size() > 1) {
+        row = vector::ExtractOp::create(rewriter, loc, vals, rowIdx);
+        if (mask)
+          rowMask = vector::ExtractOp::create(rewriter, loc, mask, rowIdx);
+      }
+      for (int64_t off = 0; off < rowLen; off += run) {
+        indices.back() = off;
+        auto ptr =
+            extractScalarPointer(loc, storeOp.getPtr(), indices, rewriter);
+        Value memRef =
+            triton::cpu::PtrToMemRefOp::create(rewriter, loc, runMemRefTy, ptr);
+        Value val = vector::ExtractStridedSliceOp::create(rewriter, loc, row,
+                                                          {off}, {run}, {1});
+        if (mask) {
+          Value runMask = vector::ExtractStridedSliceOp::create(
+              rewriter, loc, rowMask, {off}, {run}, {1});
+          vector::MaskedStoreOp::create(rewriter, loc, memRef, zeroIdx, runMask,
+                                        val);
+        } else {
+          vector::StoreOp::create(rewriter, loc, val, memRef, zeroIdx);
+        }
+      }
+    }
     rewriter.eraseOp(storeOp);
     return success();
   }

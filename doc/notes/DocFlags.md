@@ -4,18 +4,29 @@ Environment variables added in this fork on top of upstream triton-cpu. Unset me
 
 ## Compiler and code generation
 
+### Target and LLVM settings
+
 | Flag | Where it's read | What it does |
 |---|---|---|
 | `TRITON_CPU_TARGET` | `llvm.cc`, `backend/build.py`, `GetEnv.h` | `native` compiles for the build machine. Otherwise the target is riscv64 (`generic-rv64`, `+m,+f,+d,+v,+zvfhmin,+zvfbfmin`). |
 | `TRITON_RISCV_LMUL` | `llvm.cc` | Vector register group size LMUL: 1, 2, 4 or 8. Default 1 (about 19% faster than 8 on unified-attention). |
 | `TRITON_RISCV_LLVM_ARGS` | `llvm.cc` | Extra LLVM options separated by spaces. `-debug` / `-debug-only` only apply during code generation. |
+| `TRITON_VSETVL_STATS` | `MemoryOpToLLVM.cpp` | Prints how many masked loads/stores reach that lowering step. |
+| `TRITON_RISCV_FEATURES` | `llvm.cc`, `GetEnv.h` | Replaces the riscv64 target feature list `kRISCV64Features` (comma-separated, e.g. `+m,+f,+d,+v`). Unset: the built-in list. |
+
+### Code generation options
+
+| Flag | Where it's read | What it does |
+|---|---|---|
 | `TRITON_VSETVL_MINE` | `compiler.py`, `MemoryOpToLLVM.cpp` | Tail-masked loads/stores go through a stack slot with a `vsetvli` loop. |
 | `TRITON_VSETVL_CHUNK` | `compiler.py`, `MemoryOpToLLVM.cpp` | Tail-masked loads/stores are split into chunks of one 8-register group each, one `vsetvli` per chunk, kept in registers. Prints `!TRITON_VSETVL_CHUNK is set`. |
 | `TRITON_VSETVL_LANE` | `compiler.py`, `MemoryOpToLLVM.cpp` | Tail-masked loads/stores become `vp.load` / `vp.store`. |
 | `TRITON_VSETVL_REDUCE` | `compiler.py` | Masked reductions use `vp.reduce` (pass option `use-masked-reduction`). |
-| `TRITON_VSETVL_STATS` | `MemoryOpToLLVM.cpp` | Prints how many masked loads/stores reach that lowering step. |
 | `TRITON_SINK_LOADS` | `OptimizeMasks.cpp` | Moves loads and other ops down to just before their first use. |
 | `TRITON_FLIP_TO_SHUFFLE` | `compiler.py` | `=1` lowers flips with a shuffle. Off by default. |
+| `TRITON_DOT_ROWLOOP` | `compiler.py` | `=<rows>` (riscv64): dots become an `scf.for` over result rows through stack buffers (`vle` B row, scalar A, `vfmacc.vf`), `<rows>` accumulator rows per step, instead of the unrolled `vector.contract`. |
+| `TRITON_EXP_POLY` | `compiler.py` | `=1` (riscv64): f32 vector `math.exp` and `math.tanh` become MLIR's polynomial approximations instead of one `expf` / `tanhf` call per element. |
+| `TRITON_CONTIG_RUNS` | `ConvertMemoryOps.cpp`, `DecomposeFpConversions.cpp` | A load/store contiguous only in runs shorter than the row (e.g. `% 64` in a 512-wide block) becomes one vector load/store per run instead of a gather/scatter; bf16 runs move as `i16`; a bf16 → f32 → bf16 round trip returns the bf16 value. |
 
 Any of `TRITON_VSETVL_MINE`, `_CHUNK`, `_LANE` or `_REDUCE` also turns on the tail-mask → EVL rewrite (`add_tail_mask_to_evl`).
 
@@ -35,7 +46,7 @@ Read in `backend/riscv.py` and `backend/build.py`.
 
 ## Scripts only
 
-Read only by scripts under `scripts/` and `python/tutorials/cpu/`: `TRITON_ATTN`, `QWEN_RV_DIR`, `UA_CAPTURE_DIR`, `DTYPE`, `PREPACKED`, `CACHE_PADDING`, `USE_BLOCK_POINTERS`.
+Read only by scripts under `scripts/` and `python/tutorials/cpu/`: `TRITON_ATTN`, `TRITON_RISCV_LMUL_MAP` (JSON file of per-kernel, per-build LMULs for `scripts/benchmark/tailmask_eval.py`), `QWEN_RV_DIR`, `UA_CAPTURE_DIR`, `DTYPE`, `PREPACKED`, `CACHE_PADDING`, `USE_BLOCK_POINTERS`.
 
 ## LLVM options (`~/llvm-project`)
 

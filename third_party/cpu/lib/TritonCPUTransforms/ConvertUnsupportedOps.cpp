@@ -397,6 +397,12 @@ struct ConvertUnsupportedOps
       patterns.add<ConvertBf16ToFp32<arith::AddFOp>>(context);
       patterns.add<ConvertBf16ToFp32<arith::SubFOp>>(context);
       patterns.add<ConvertBf16ToFp32<arith::MulFOp>>(context);
+      // tl.maximum / tl.minimum (e.g. ReLU): left in bf16, LLVM scalarizes
+      // them with one __truncsfbf2 call per element when zvfbfmin is missing.
+      patterns.add<ConvertBf16ToFp32<arith::MaxNumFOp>>(context);
+      patterns.add<ConvertBf16ToFp32<arith::MaximumFOp>>(context);
+      patterns.add<ConvertBf16ToFp32<arith::MinNumFOp>>(context);
+      patterns.add<ConvertBf16ToFp32<arith::MinimumFOp>>(context);
       patterns.add<ConvertIToBf16ToFp32<arith::SIToFPOp>>(context);
       patterns.add<ConvertIToBf16ToFp32<arith::UIToFPOp>>(context);
       patterns.add<ConvertBf16MaskedLoadOp>(context);
